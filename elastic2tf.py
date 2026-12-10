@@ -443,6 +443,7 @@ class Ctx:
         self.rule_report = []                # per rule: status, name, id, type, reasons, connectors
         self.fleet_agent_policies = {}       # agent policy-id -> {name, managed}
         self.fleet_policy_addr = {}          # agent policy-id -> tf-adres .policy_id
+        self.fleet_policy_rn = {}            # agent policy-id -> resource-naam
         self.fleet_skipped_managed = set()   # overgeslagen managed agent policies
         self.fleet_embedded_pp = []          # package_policies uit agent_policies?full=true
         self.fleet_pp_seen = set()
@@ -1589,41 +1590,91 @@ def fleet_file_name(name, rn):
     return (base or rn)[:120]
 
 
-def render_fleet_split(entries, header, with_moved):
-    """Agent policies -> {pad: inhoud}: per policy een .tf-bestand in de submap FLEET_AP_MODULE (een
-    Terraform-module, want Terraform leest geen submappen), plus versions.tf en outputs.tf daarin en
-    de module-aanroep in fleet_agent_policies.tf. Geeft ook de moved-blocks (oud adres, nieuw adres)."""
-    files, used, outs, moved = {}, set(), [], []
+FLEET_FILES = ("fleet_agent_policies.tf", "fleet_integration_policies.tf", "fleet_integrations.tf")
+
+
+def render_fleet_split(ctx, header, with_moved):
+    """Fleet -> {pad: inhoud} in de submap FLEET_AP_MODULE (een Terraform-module, want Terraform leest
+    geen submappen): per agent policy één bestand met de policy én zijn integration policies, de
+    packages in integrations.tf, plus versions.tf, variables.tf (secrets) en outputs.tf. In de root
+    alleen de module-aanroep (fleet_agent_policies.tf). Geeft ook {oud adres: module-adres} en de
+    moved-blocks [(van, naar)]."""
     m = FLEET_AP_MODULE
-    for b, comment in entries:
+    agents = ctx.blocks.pop("fleet_agent_policies.tf", [])
+    ipols = ctx.blocks.pop("fleet_integration_policies.tf", [])
+    pkgs = ctx.blocks.pop("fleet_integrations.tf", [])
+    files, addr_map, moved = {}, {}, []
+    for_each_keys = defaultdict(set)
+
+    def one(b, comment):
+        rtype, rn = HEADER_RE.match(b.header).groups()
+        old = f"{rtype}.{rn}"
+        new = f"module.{m}.{old}"
+        addr_map[old] = new
+        if with_moved:
+            if rtype in FOR_EACH_LABELS and not getattr(b, "single", False):
+                # keten: los block (<= v0.3 / --no-for-each) -> for_each-adres (v0.4+) -> module
+                name = next((x[1] for k, a, _, x in b.items if k == "attr" and a == "name" and x[0] == "val"),
+                            None)
+                key, base, i = str(b.key or name or rn), str(b.key or name or rn), 2
+                while key in for_each_keys[rtype]:
+                    key, i = f"{base} ({i})", i + 1
+                for_each_keys[rtype].add(key)
+                fe = f"{rtype}.{FOR_EACH_LABELS[rtype]}[{hcl_str(key)}]"
+                moved.extend([(old, fe), (fe, new)])
+            else:
+                moved.append((old, new))
+        return (f"# {comment}\n" if comment else "") + b.render() + "\n"
+
+    by_parent = defaultdict(list)
+    for b, c in ipols:
+        by_parent[getattr(b, "parent", None)].append((b, c))
+    used, outs = set(), []
+    for b, comment in agents:
         rn = HEADER_RE.match(b.header).group(2)
         base = getattr(b, "fname", None) or rn
         fname, i = base, 2
-        while fname.lower() in used:
+        while fname.lower() in used or fname.lower() in ("versions", "variables", "outputs", "integrations",
+                                                          "integration-policies"):
             fname, i = f"{base}-{i}", i + 1
         used.add(fname.lower())
-        files[f"{m}/{fname}.tf"] = header + "\n" + (f"# {comment}\n" if comment else "") + b.render() + "\n"
+        parts = [one(b, comment)]
+        kids = by_parent.pop(rn, [])
+        if kids:
+            parts.append(f"# ---- integration policies van deze agent policy ({len(kids)})\n")
+            parts += [one(kb, kc) for kb, kc in kids]
+        files[f"{m}/{fname}.tf"] = header + "\n" + "\n".join(parts)
         outs.append((hcl_str(rn), f"elasticstack_fleet_agent_policy.{rn}.policy_id"))
-        if with_moved:
-            name = next((x[1] for k, a, _, x in b.items if k == "attr" and a == "name" and x[0] == "val"), None)
-            fe = f"elasticstack_fleet_agent_policy.{FOR_EACH_LABELS['elasticstack_fleet_agent_policy']}" \
-                 f"[{hcl_str(str(name or rn))}]"
-            # keten: los block (<= v0.3 / --no-for-each) -> for_each-adres (v0.4 - v0.10) -> module
-            moved += [(f"elasticstack_fleet_agent_policy.{rn}", fe),
-                      (fe, f"module.{m}.elasticstack_fleet_agent_policy.{rn}")]
+    rest = [x for v in by_parent.values() for x in v]  # integration policies zonder agent policy in deze run
+    if rest:
+        files[f"{m}/integration-policies.tf"] = header + "\n" + (
+            "# Integration policies waarvan de agent policy niet in deze run zit.\n\n") + \
+            "\n".join(one(b, c) for b, c in rest)
+    if pkgs:
+        files[f"{m}/integrations.tf"] = header + "\n" + (
+            "# Installatie van de integration packages die de policies gebruiken.\n\n") + \
+            "\n".join(one(b, c) for b, c in pkgs)
     files[f"{m}/versions.tf"] = header + "\n" + (
         "terraform {\n  required_providers {\n    elasticstack = {\n"
         "      source = \"elastic/elasticstack\"\n    }\n  }\n}\n")
-    files[f"{m}/outputs.tf"] = header + "\n" + (
-        "# policy_id per agent policy, voor de integration policies in de root-module.\n"
-        "output \"policy_ids\" {\n  value = {\n" + "\n".join(
-            f"    {k.ljust(max(len(x) for x, _ in outs))} = {v}" for k, v in outs) + "\n  }\n}\n")
+    if outs:
+        files[f"{m}/outputs.tf"] = header + "\n" + (
+            "# policy_id per agent policy.\n"
+            "output \"policy_ids\" {\n  value = {\n" + "\n".join(
+                f"    {k.ljust(max(len(x) for x, _ in outs))} = {v}" for k, v in outs) + "\n  }\n}\n")
+    args = ""
+    if ctx.fleet_secrets:  # secrets komen van de root-variabelen (runner: TF_VAR_...) via de module
+        files[f"{m}/variables.tf"] = header + "\n" + "# Secrets van de integration policies; gevuld vanuit de " \
+            "root-module.\n\n" + "\n".join(f'variable "{v}" {{\n  type      = string\n  sensitive = true\n}}\n'
+                                           for v, _ in ctx.fleet_secrets)
+        w = max(len(v) for v, _ in ctx.fleet_secrets)
+        args = "\n" + "\n".join(f"  {v.ljust(w)} = var.{v}" for v, _ in ctx.fleet_secrets) + "\n"
     files["fleet_agent_policies.tf"] = header + "\n" + (
-        f"# De Fleet agent policies staan elk in een eigen bestand in {m}/.\n"
-        "# Terraform leest geen submappen, daarom is die map een module. Na het toevoegen of\n"
-        "# hernoemen van de module eenmalig 'terraform init' draaien.\n\n"
-        f'module "{m}" {{\n  source = "./{m}"\n}}\n')
-    return files, moved
+        f"# De Fleet agent policies staan elk in een eigen bestand in {m}/, samen met hun\n"
+        "# integration policies. Terraform leest geen submappen, daarom is die map een module.\n"
+        "# Na het toevoegen of hernoemen van de module eenmalig 'terraform init' draaien.\n\n"
+        f'module "{m}" {{\n  source = "./{m}"\n{args}}}\n')
+    return files, addr_map, moved
 
 
 def conv_fleet_agent_policy(doc, ctx, space):
@@ -1649,13 +1700,9 @@ def conv_fleet_agent_policy(doc, ctx, space):
         rn = ctx.unique("fleet_agent_policy", name or pid, "fap")
         addr = f"elasticstack_fleet_agent_policy.{rn}"
         b = Block(f'resource "elasticstack_fleet_agent_policy" "{rn}"')
-        if ctx.split_fleet:  # in de module: verwijzen via de output, importeren op het module-adres
-            ctx.fleet_policy_addr[pid] = f'module.{FLEET_AP_MODULE}.policy_ids["{rn}"]'
-            imp_addr = f"module.{FLEET_AP_MODULE}.{addr}"
-            b.fname = fleet_file_name(name or pid, rn)
-        else:
-            ctx.fleet_policy_addr[pid] = f"{addr}.policy_id"
-            imp_addr = addr
+        ctx.fleet_policy_addr[pid] = f"{addr}.policy_id"
+        ctx.fleet_policy_rn[pid] = rn
+        b.fname = fleet_file_name(name or pid, rn)  # bestandsnaam in de module (--output-dir)
         new_id = None if ctx.args.no_keep_ids else fleet_id(ctx, "agent", name, pid)
         b.attr("policy_id", new_id)
         b.attr("name", name)
@@ -1710,7 +1757,7 @@ def conv_fleet_agent_policy(doc, ctx, space):
             comment += f" — bron-ID '{pid}'"
         ctx.add("fleet_agent_policies.tf", "fleet_agent_policy", b, comment=comment)
         if new_id in (None, pid):
-            ctx.imp(imp_addr, f"{(fleet_space_ids(p, sp) or ['default'])[0]}/{pid}")
+            ctx.imp(addr, f"{(fleet_space_ids(p, sp) or ['default'])[0]}/{pid}")
 
 
 def legacy_vars(v):
@@ -1895,6 +1942,7 @@ def conv_fleet_integration_policy(doc, ctx, space):
             rendered = render_fleet_inputs(inputs, b.indent + 1)
             b.items.append(("attr", "inputs", rendered, ("fleetinputs", inputs)))
         b.single = bool(secrets)  # secrets (sensitive) mogen niet in een for_each-map
+        b.parent = next((ctx.fleet_policy_rn[x] for x in parents if x in ctx.fleet_policy_rn), None)
         missing = [x for x in parents if x not in ctx.fleet_policy_addr]
         comment = f"{name} ({pkg.get('title') or pkg['name']} {pkg.get('version') or ''})".replace(" )", ")")
         if missing:
@@ -2704,9 +2752,9 @@ def main():
                         "met for_each over een locals-map per type")
     p.add_argument("--with-imports", action="store_true", help="import-blocks toevoegen (TF >= 1.5)")
     p.add_argument("--no-split-fleet-policies", action="store_true",
-                   help="Fleet agent policies bij --output-dir allemaal in fleet_agent_policies.tf "
-                        "(zoals vóór v0.11.0) i.p.v. één bestand per policy in de submap "
-                        f"{FLEET_AP_MODULE}/ (een Terraform-module)")
+                   help="Fleet bij --output-dir in fleet_agent_policies.tf, fleet_integration_policies.tf "
+                        "en fleet_integrations.tf (zoals vóór v0.11.0) i.p.v. één bestand per agent policy "
+                        f"met zijn integration policies in de submap {FLEET_AP_MODULE}/ (een Terraform-module)")
     p.add_argument("--cluster-uuid", help="Cluster UUID voor import-IDs van ES-resources (GET /)")
 
     g = p.add_argument_group("direct ophalen via de API")
@@ -2870,10 +2918,9 @@ def main():
 
     # ---- output samenstellen
     header = make_header(args)
-    files, addr_map, sub_files, split_moved = {}, {}, {}, []
+    files, addr_map, sub_files, split_moved, split_map = {}, {}, {}, [], {}
     if ctx.split_fleet and ctx.blocks.get("fleet_agent_policies.tf"):
-        sub_files, split_moved = render_fleet_split(ctx.blocks.pop("fleet_agent_policies.tf"), header,
-                                                    args.with_moved)
+        sub_files, split_map, split_moved = render_fleet_split(ctx, header, args.with_moved)
     for fname, entries in ctx.blocks.items():
         if args.no_for_each:
             body = "\n".join((f"# {c}\n" if c else "") + b.render() + "\n" for b, c in entries)
@@ -2901,11 +2948,11 @@ def main():
     if args.with_provider:
         files["provider.tf"] = header + "\n" + PROVIDER_BLOCK
     if ctx.imports:
-        files["imports.tf"] = header + "\n" + "\n".join(ctx.imports)
+        files["imports.tf"] = header + "\n" + apply_addr_map("\n".join(ctx.imports), split_map)
     if args.with_moved and (addr_map or split_moved):
         files["moved.tf"] = header + (
             "# Verplaatst resources uit de state van een eerdere versie (losse blocks) naar de\n"
-            "# for_each-adressen (en Fleet agent policies naar de module). Na een geslaagde apply\n"
+            "# for_each-adressen (en Fleet-resources naar de module). Na een geslaagde apply\n"
             "# mag dit bestand weg.\n\n") + "\n".join(
             f"moved {{\n  from = {old}\n  to   = {new}\n}}\n" for old, new in [*addr_map.items(), *split_moved])
     files = {k: (v if k == "moved.tf" else apply_addr_map(v, addr_map)) for k, v in files.items()}
@@ -2913,17 +2960,18 @@ def main():
 
     if args.output_dir:
         os.makedirs(args.output_dir, exist_ok=True)
-        if sub_files:  # oude, door ons gegenereerde policy-bestanden (verwijderde/hernoemde policies) opruimen
+        if sub_files:  # oude, door ons gegenereerde Fleet-bestanden (verwijderde/hernoemde policies) opruimen
             sub = os.path.join(args.output_dir, FLEET_AP_MODULE)
             os.makedirs(sub, exist_ok=True)
-            for old in os.listdir(sub):
-                pth = os.path.join(sub, old)
-                if old.endswith(".tf") and f"{FLEET_AP_MODULE}/{old}" not in sub_files and os.path.isfile(pth):
+            stale = [f"{FLEET_AP_MODULE}/{x}" for x in os.listdir(sub)] + list(FLEET_FILES[1:])
+            for old in stale:
+                pth = os.path.join(args.output_dir, old)
+                if old.endswith(".tf") and old not in sub_files and old not in files and os.path.isfile(pth):
                     with open(pth, encoding="utf-8", errors="replace") as f:
                         ours = f.readline().startswith("# Gegenereerd door ")
                     if ours:
                         os.remove(pth)
-                        print(f"  Verwijderd (policy niet meer in de output): {FLEET_AP_MODULE}/{old}",
+                        print(f"  Verwijderd (niet meer in de output): {old}",
                               file=sys.stderr)
         for fname, content in {**files, **ctx.extra_files}.items():
             with open(os.path.join(args.output_dir, fname), "w", encoding="utf-8") as f:
