@@ -364,6 +364,7 @@ gerefereerde objecten (data views, visualisaties). Een `export.ndjson` uit
 |-------|-----------|
 | `--keep-policy-ids` | `policy_id` gelijk houden aan het bron-ID (default: naam in kleine letters, spaties → `-`). |
 | `--no-fleet-integrations` | Geen `elasticstack_fleet_integration` (package-installatie) genereren; integration policies gebruiken dan alleen de package-naam. |
+| `--no-split-fleet-policies` | Bij `--output-dir` Fleet in `fleet_agent_policies.tf`, `fleet_integration_policies.tf` en `fleet_integrations.tf` (met `for_each`), zoals vóór v0.11.0, in plaats van één bestand per agent policy met zijn integration policies in de submap `fleet_agent_policies/`. |
 
 Zie verder [Fleet policies](#fleet-policies).
 
@@ -426,9 +427,11 @@ Met `--output-dir` komt elk type in een eigen bestand:
 | `saved_objects.tf` + `saved_objects.ndjson` | import van saved objects; de ndjson staat ernaast |
 | `variables.tf` | variabelen per connector-secret (`conn1_user`, …) + `local.connector_secrets` (alleen als er connectors met secrets zijn) |
 | `connector_secrets.tfvars.example` | placeholders voor de connector-secrets (niet bij output naar stdout) |
-| `fleet_agent_policies.tf` | Fleet agent policies |
-| `fleet_integration_policies.tf` | Fleet integration policies (package policies) |
-| `fleet_integrations.tf` | installatie van de gebruikte integration packages |
+| `fleet_agent_policies.tf` | aanroep van de module `fleet_agent_policies` (met `-o`/stdout of `--no-split-fleet-policies`: de agent policies zelf) |
+| `fleet_agent_policies/<policy>.tf` | per Fleet agent policy één bestand met de policy, zijn integration packages en integration policies (zie [Fleet policies](#fleet-policies)) |
+| `fleet_agent_policies/integrations.tf` | alleen packages die door meerdere agent policies gebruikt worden |
+| `fleet_agent_policies/versions.tf`, `variables.tf`, `outputs.tf` | provider, secrets-variabelen en `policy_ids` van de module |
+| `fleet_integration_policies.tf`, `fleet_integrations.tf` | alleen met `-o`/stdout, `--no-split-fleet-policies` of zonder agent policies in de run |
 | `fleet_secrets.tfvars.example` | placeholders voor secrets van integration policies (variabelen staan in `variables.tf`) |
 | `provider.tf` | alleen met `--with-provider` |
 | `imports.tf` | alleen met `--with-imports` |
@@ -788,6 +791,27 @@ meegehaald.
 
 Gedrag:
 
+- **Eén bestand per agent policy**: met `--output-dir` komt elke agent policy samen met zijn
+  integration policies in een eigen bestand in de submap `fleet_agent_policies/`, genoemd naar de
+  policy (`Kafka consumer` → `fleet_agent_policies/kafka-consumer.tf`), als gewone resource-blocks
+  (geen `for_each`). Een integratie die aan meerdere agent policies hangt staat bij de eerste;
+  integraties waarvan de agent policy niet in de run zit staan in `integration-policies.tf`. Een
+  package (`elasticstack_fleet_integration`) dat maar door één agent policy gebruikt wordt, staat
+  in het bestand van die policy; een package dat door meerdere agent policies gebruikt wordt
+  staat in `integrations.tf` (een package mag maar één keer bestaan).
+  Terraform leest geen submappen, daarom is die map een **module**: `fleet_agent_policies.tf`
+  roept hem aan en geeft de Fleet-secrets door (`fleet_x = var.fleet_x`; de variabelen staan
+  zowel in de root `variables.tf` als in `fleet_agent_policies/variables.tf`). `versions.tf` noemt
+  de provider, `outputs.tf` geeft `policy_ids` terug. Na de eerste keer (of een nieuwe module)
+  eenmalig `terraform init` draaien. Import-blocks gebruiken het module-adres
+  (`module.fleet_agent_policies.elasticstack_fleet_agent_policy.<naam>`).
+  Door elastic2tf gemaakte bestanden die bij een nieuwe run niet meer terugkomen (policy
+  verwijderd, hernoemd of niet geselecteerd met `--items`, en de oude
+  `fleet_integration_policies.tf`/`fleet_integrations.tf` in de root), worden opgeruimd; eigen
+  bestanden blijven staan. Bestaande state uit een eerdere versie: gebruik `--with-moved`
+  (verplaatst losse blocks en `for_each`-adressen naar de module).
+  Met `-o` of naar stdout, met `--no-split-fleet-policies`, of als er geen agent policies in de
+  run zitten, staat Fleet zoals voorheen in de root.
 - **Selectie**: een integration policy gaat mee als zijn agent policy in dezelfde run wordt
   omgezet. Selecteer je met `--items` alleen agent policies, dan vallen integraties van andere
   agent policies weg. Een integratie die aan meerdere agent policies hangt krijgt
