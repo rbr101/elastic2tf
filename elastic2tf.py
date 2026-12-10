@@ -82,7 +82,7 @@ Voorbeelden
   ./elastic2tf.py --list-types
 """
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 import argparse
 import fnmatch
@@ -450,6 +450,9 @@ class Ctx:
         self.fleet_secrets = []              # [(variabelenaam, omschrijving)]
         self.fleet_ids = {}                  # "agent"/"integration" -> gebruikte policy_id's
         self.fleet_id_changed = []           # [(soort, naam, bron-ID, nieuw ID)]
+        # agent policies elk in een eigen bestand in een submap (= Terraform-module), alleen bij --output-dir
+        self.split_fleet = bool(getattr(args, "output_dir", None)) and \
+            not getattr(args, "no_split_fleet_policies", False)
 
     def unique(self, rtype, name, prefix="r"):
         base = tf_name(name, prefix)
@@ -1577,6 +1580,52 @@ def fleet_monitoring_options(p):
     return out or None
 
 
+FLEET_AP_MODULE = "fleet_agent_policies"   # submap/module voor de agent policies (--output-dir)
+
+
+def fleet_file_name(name, rn):
+    """Bestandsnaam voor één agent policy: de naam in kleine letters, andere tekens -> '-'."""
+    base = re.sub(r"[^a-z0-9._-]+", "-", str(name).lower()).strip("-.")
+    return (base or rn)[:120]
+
+
+def render_fleet_split(entries, header, with_moved):
+    """Agent policies -> {pad: inhoud}: per policy een .tf-bestand in de submap FLEET_AP_MODULE (een
+    Terraform-module, want Terraform leest geen submappen), plus versions.tf en outputs.tf daarin en
+    de module-aanroep in fleet_agent_policies.tf. Geeft ook de moved-blocks (oud adres, nieuw adres)."""
+    files, used, outs, moved = {}, set(), [], []
+    m = FLEET_AP_MODULE
+    for b, comment in entries:
+        rn = HEADER_RE.match(b.header).group(2)
+        base = getattr(b, "fname", None) or rn
+        fname, i = base, 2
+        while fname.lower() in used:
+            fname, i = f"{base}-{i}", i + 1
+        used.add(fname.lower())
+        files[f"{m}/{fname}.tf"] = header + "\n" + (f"# {comment}\n" if comment else "") + b.render() + "\n"
+        outs.append((hcl_str(rn), f"elasticstack_fleet_agent_policy.{rn}.policy_id"))
+        if with_moved:
+            name = next((x[1] for k, a, _, x in b.items if k == "attr" and a == "name" and x[0] == "val"), None)
+            fe = f"elasticstack_fleet_agent_policy.{FOR_EACH_LABELS['elasticstack_fleet_agent_policy']}" \
+                 f"[{hcl_str(str(name or rn))}]"
+            # keten: los block (<= v0.3 / --no-for-each) -> for_each-adres (v0.4 - v0.10) -> module
+            moved += [(f"elasticstack_fleet_agent_policy.{rn}", fe),
+                      (fe, f"module.{m}.elasticstack_fleet_agent_policy.{rn}")]
+    files[f"{m}/versions.tf"] = header + "\n" + (
+        "terraform {\n  required_providers {\n    elasticstack = {\n"
+        "      source = \"elastic/elasticstack\"\n    }\n  }\n}\n")
+    files[f"{m}/outputs.tf"] = header + "\n" + (
+        "# policy_id per agent policy, voor de integration policies in de root-module.\n"
+        "output \"policy_ids\" {\n  value = {\n" + "\n".join(
+            f"    {k.ljust(max(len(x) for x, _ in outs))} = {v}" for k, v in outs) + "\n  }\n}\n")
+    files["fleet_agent_policies.tf"] = header + "\n" + (
+        f"# De Fleet agent policies staan elk in een eigen bestand in {m}/.\n"
+        "# Terraform leest geen submappen, daarom is die map een module. Na het toevoegen of\n"
+        "# hernoemen van de module eenmalig 'terraform init' draaien.\n\n"
+        f'module "{m}" {{\n  source = "./{m}"\n}}\n')
+    return files, moved
+
+
 def conv_fleet_agent_policy(doc, ctx, space):
     items = fleet_items(doc)
     if isinstance(items, tuple):
@@ -1599,8 +1648,14 @@ def conv_fleet_agent_policy(doc, ctx, space):
             continue
         rn = ctx.unique("fleet_agent_policy", name or pid, "fap")
         addr = f"elasticstack_fleet_agent_policy.{rn}"
-        ctx.fleet_policy_addr[pid] = f"{addr}.policy_id"
         b = Block(f'resource "elasticstack_fleet_agent_policy" "{rn}"')
+        if ctx.split_fleet:  # in de module: verwijzen via de output, importeren op het module-adres
+            ctx.fleet_policy_addr[pid] = f'module.{FLEET_AP_MODULE}.policy_ids["{rn}"]'
+            imp_addr = f"module.{FLEET_AP_MODULE}.{addr}"
+            b.fname = fleet_file_name(name or pid, rn)
+        else:
+            ctx.fleet_policy_addr[pid] = f"{addr}.policy_id"
+            imp_addr = addr
         new_id = None if ctx.args.no_keep_ids else fleet_id(ctx, "agent", name, pid)
         b.attr("policy_id", new_id)
         b.attr("name", name)
@@ -1655,7 +1710,7 @@ def conv_fleet_agent_policy(doc, ctx, space):
             comment += f" — bron-ID '{pid}'"
         ctx.add("fleet_agent_policies.tf", "fleet_agent_policy", b, comment=comment)
         if new_id in (None, pid):
-            ctx.imp(addr, f"{(fleet_space_ids(p, sp) or ['default'])[0]}/{pid}")
+            ctx.imp(imp_addr, f"{(fleet_space_ids(p, sp) or ['default'])[0]}/{pid}")
 
 
 def legacy_vars(v):
@@ -2648,6 +2703,10 @@ def main():
                    help="Elk object als los resource-block (zoals vóór v0.4.0) i.p.v. één resource "
                         "met for_each over een locals-map per type")
     p.add_argument("--with-imports", action="store_true", help="import-blocks toevoegen (TF >= 1.5)")
+    p.add_argument("--no-split-fleet-policies", action="store_true",
+                   help="Fleet agent policies bij --output-dir allemaal in fleet_agent_policies.tf "
+                        "(zoals vóór v0.11.0) i.p.v. één bestand per policy in de submap "
+                        f"{FLEET_AP_MODULE}/ (een Terraform-module)")
     p.add_argument("--cluster-uuid", help="Cluster UUID voor import-IDs van ES-resources (GET /)")
 
     g = p.add_argument_group("direct ophalen via de API")
@@ -2811,7 +2870,10 @@ def main():
 
     # ---- output samenstellen
     header = make_header(args)
-    files, addr_map = {}, {}
+    files, addr_map, sub_files, split_moved = {}, {}, {}, []
+    if ctx.split_fleet and ctx.blocks.get("fleet_agent_policies.tf"):
+        sub_files, split_moved = render_fleet_split(ctx.blocks.pop("fleet_agent_policies.tf"), header,
+                                                    args.with_moved)
     for fname, entries in ctx.blocks.items():
         if args.no_for_each:
             body = "\n".join((f"# {c}\n" if c else "") + b.render() + "\n" for b, c in entries)
@@ -2840,15 +2902,29 @@ def main():
         files["provider.tf"] = header + "\n" + PROVIDER_BLOCK
     if ctx.imports:
         files["imports.tf"] = header + "\n" + "\n".join(ctx.imports)
-    if args.with_moved and addr_map:
+    if args.with_moved and (addr_map or split_moved):
         files["moved.tf"] = header + (
             "# Verplaatst resources uit de state van een eerdere versie (losse blocks) naar de\n"
-            "# for_each-adressen. Na een geslaagde apply mag dit bestand weg.\n\n") + "\n".join(
-            f"moved {{\n  from = {old}\n  to   = {new}\n}}\n" for old, new in addr_map.items())
+            "# for_each-adressen (en Fleet agent policies naar de module). Na een geslaagde apply\n"
+            "# mag dit bestand weg.\n\n") + "\n".join(
+            f"moved {{\n  from = {old}\n  to   = {new}\n}}\n" for old, new in [*addr_map.items(), *split_moved])
     files = {k: (v if k == "moved.tf" else apply_addr_map(v, addr_map)) for k, v in files.items()}
+    files.update(sub_files)  # module-bestanden: eigen adressen, geen addr_map
 
     if args.output_dir:
         os.makedirs(args.output_dir, exist_ok=True)
+        if sub_files:  # oude, door ons gegenereerde policy-bestanden (verwijderde/hernoemde policies) opruimen
+            sub = os.path.join(args.output_dir, FLEET_AP_MODULE)
+            os.makedirs(sub, exist_ok=True)
+            for old in os.listdir(sub):
+                pth = os.path.join(sub, old)
+                if old.endswith(".tf") and f"{FLEET_AP_MODULE}/{old}" not in sub_files and os.path.isfile(pth):
+                    with open(pth, encoding="utf-8", errors="replace") as f:
+                        ours = f.readline().startswith("# Gegenereerd door ")
+                    if ours:
+                        os.remove(pth)
+                        print(f"  Verwijderd (policy niet meer in de output): {FLEET_AP_MODULE}/{old}",
+                              file=sys.stderr)
         for fname, content in {**files, **ctx.extra_files}.items():
             with open(os.path.join(args.output_dir, fname), "w", encoding="utf-8") as f:
                 f.write(content)

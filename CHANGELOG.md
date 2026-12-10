@@ -4,6 +4,21 @@ Alle noemenswaardige wijzigingen in dit project. Formaat volgens
 [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/), versies volgens
 [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2026-12-10
+
+### Gewijzigd
+- Met `--output-dir` komt elke Fleet agent policy in een eigen bestand in de submap
+  `fleet_agent_policies/` (bijv. `fleet_agent_policies/kafka-consumer.tf`), als los resource-block.
+  Die submap is een Terraform-module (Terraform leest geen submappen): `fleet_agent_policies.tf`
+  roept hem aan, `versions.tf` en `outputs.tf` (output `policy_ids`) staan in de submap. Integration
+  policies verwijzen via `module.fleet_agent_policies.policy_ids["<naam>"]`; import-blocks gebruiken
+  het module-adres. Na de upgrade eenmalig `terraform init`.
+- Door elastic2tf gemaakte bestanden in de submap die niet meer terugkomen, worden opgeruimd.
+
+### Toegevoegd
+- `--no-split-fleet-policies`: alle agent policies in één `fleet_agent_policies.tf` (oude gedrag).
+- `--with-moved` verplaatst bestaande agent policies (los block of `for_each`-adres) naar de module.
+
 ## [0.10.0] - 2026-11-26
 
 ### Toegevoegd

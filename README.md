@@ -364,6 +364,7 @@ gerefereerde objecten (data views, visualisaties). Een `export.ndjson` uit
 |-------|-----------|
 | `--keep-policy-ids` | `policy_id` gelijk houden aan het bron-ID (default: naam in kleine letters, spaties → `-`). |
 | `--no-fleet-integrations` | Geen `elasticstack_fleet_integration` (package-installatie) genereren; integration policies gebruiken dan alleen de package-naam. |
+| `--no-split-fleet-policies` | Bij `--output-dir` alle agent policies in één `fleet_agent_policies.tf` (met `for_each`), zoals vóór v0.11.0, in plaats van één bestand per policy in de submap `fleet_agent_policies/`. |
 
 Zie verder [Fleet policies](#fleet-policies).
 
@@ -426,7 +427,8 @@ Met `--output-dir` komt elk type in een eigen bestand:
 | `saved_objects.tf` + `saved_objects.ndjson` | import van saved objects; de ndjson staat ernaast |
 | `variables.tf` | variabelen per connector-secret (`conn1_user`, …) + `local.connector_secrets` (alleen als er connectors met secrets zijn) |
 | `connector_secrets.tfvars.example` | placeholders voor de connector-secrets (niet bij output naar stdout) |
-| `fleet_agent_policies.tf` | Fleet agent policies |
+| `fleet_agent_policies.tf` | aanroep van de module `fleet_agent_policies` (met `-o`/stdout of `--no-split-fleet-policies`: de agent policies zelf) |
+| `fleet_agent_policies/<policy>.tf` | per Fleet agent policy één bestand, plus `versions.tf` en `outputs.tf` (zie [Fleet policies](#fleet-policies)) |
 | `fleet_integration_policies.tf` | Fleet integration policies (package policies) |
 | `fleet_integrations.tf` | installatie van de gebruikte integration packages |
 | `fleet_secrets.tfvars.example` | placeholders voor secrets van integration policies (variabelen staan in `variables.tf`) |
@@ -788,6 +790,19 @@ meegehaald.
 
 Gedrag:
 
+- **Eén bestand per agent policy**: met `--output-dir` komt elke agent policy in een eigen
+  bestand in de submap `fleet_agent_policies/`, genoemd naar de policy (`Kafka consumer` →
+  `fleet_agent_policies/kafka-consumer.tf`), als gewoon resource-block (geen `for_each`).
+  Terraform leest geen submappen, daarom is die map een **module**: `fleet_agent_policies.tf`
+  roept hem aan, `fleet_agent_policies/versions.tf` noemt de provider en
+  `fleet_agent_policies/outputs.tf` geeft de `policy_id` per policy terug
+  (`module.fleet_agent_policies.policy_ids["kafka_consumer"]`), waar de integration policies naar
+  verwijzen. Na de eerste keer (of een nieuwe module) eenmalig `terraform init` draaien.
+  Bestanden in de submap die door elastic2tf zijn gemaakt maar bij een nieuwe run niet meer
+  terugkomen (policy verwijderd, hernoemd of niet geselecteerd met `--items`), worden opgeruimd;
+  eigen bestanden blijven staan. Bestaande state uit een eerdere versie: gebruik `--with-moved`
+  (verplaatst `elasticstack_fleet_agent_policy.<naam>` en het `for_each`-adres naar de module).
+  Met `-o` of naar stdout, of met `--no-split-fleet-policies`, staat alles in één bestand.
 - **Selectie**: een integration policy gaat mee als zijn agent policy in dezelfde run wordt
   omgezet. Selecteer je met `--items` alleen agent policies, dan vallen integraties van andere
   agent policies weg. Een integratie die aan meerdere agent policies hangt krijgt
