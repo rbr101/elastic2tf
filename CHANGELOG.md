@@ -9,7 +9,9 @@ Alle noemenswaardige wijzigingen in dit project. Formaat volgens
 ### Gewijzigd
 - Met `--output-dir` komt elke Fleet agent policy samen met zijn integration policies in een eigen
   bestand in de submap `fleet_agent_policies/` (bijv. `fleet_agent_policies/kafka-consumer.tf`),
-  als losse resource-blocks; de packages staan in `fleet_agent_policies/integrations.tf`.
+  als losse resource-blocks, met de integration packages die alleen die policy gebruikt.
+  Packages die door meerdere agent policies gebruikt worden staan in
+  `fleet_agent_policies/integrations.tf`.
   Die submap is een Terraform-module (Terraform leest geen submappen): `fleet_agent_policies.tf`
   roept hem aan en geeft de Fleet-secrets door; `versions.tf`, `variables.tf` en `outputs.tf`
   (`policy_ids`) staan in de submap. Import-blocks gebruiken het module-adres. Na de upgrade

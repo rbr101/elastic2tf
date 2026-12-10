@@ -428,8 +428,8 @@ Met `--output-dir` komt elk type in een eigen bestand:
 | `variables.tf` | variabelen per connector-secret (`conn1_user`, …) + `local.connector_secrets` (alleen als er connectors met secrets zijn) |
 | `connector_secrets.tfvars.example` | placeholders voor de connector-secrets (niet bij output naar stdout) |
 | `fleet_agent_policies.tf` | aanroep van de module `fleet_agent_policies` (met `-o`/stdout of `--no-split-fleet-policies`: de agent policies zelf) |
-| `fleet_agent_policies/<policy>.tf` | per Fleet agent policy één bestand met de policy en zijn integration policies (zie [Fleet policies](#fleet-policies)) |
-| `fleet_agent_policies/integrations.tf` | installatie van de gebruikte integration packages |
+| `fleet_agent_policies/<policy>.tf` | per Fleet agent policy één bestand met de policy, zijn integration packages en integration policies (zie [Fleet policies](#fleet-policies)) |
+| `fleet_agent_policies/integrations.tf` | alleen packages die door meerdere agent policies gebruikt worden |
 | `fleet_agent_policies/versions.tf`, `variables.tf`, `outputs.tf` | provider, secrets-variabelen en `policy_ids` van de module |
 | `fleet_integration_policies.tf`, `fleet_integrations.tf` | alleen met `-o`/stdout, `--no-split-fleet-policies` of zonder agent policies in de run |
 | `fleet_secrets.tfvars.example` | placeholders voor secrets van integration policies (variabelen staan in `variables.tf`) |
@@ -795,8 +795,10 @@ Gedrag:
   integration policies in een eigen bestand in de submap `fleet_agent_policies/`, genoemd naar de
   policy (`Kafka consumer` → `fleet_agent_policies/kafka-consumer.tf`), als gewone resource-blocks
   (geen `for_each`). Een integratie die aan meerdere agent policies hangt staat bij de eerste;
-  integraties waarvan de agent policy niet in de run zit staan in `integration-policies.tf`. De
-  packages (`elasticstack_fleet_integration`) staan in `integrations.tf`.
+  integraties waarvan de agent policy niet in de run zit staan in `integration-policies.tf`. Een
+  package (`elasticstack_fleet_integration`) dat maar door één agent policy gebruikt wordt, staat
+  in het bestand van die policy; een package dat door meerdere agent policies gebruikt wordt
+  staat in `integrations.tf` (een package mag maar één keer bestaan).
   Terraform leest geen submappen, daarom is die map een **module**: `fleet_agent_policies.tf`
   roept hem aan en geeft de Fleet-secrets door (`fleet_x = var.fleet_x`; de variabelen staan
   zowel in de root `variables.tf` als in `fleet_agent_policies/variables.tf`). `versions.tf` noemt

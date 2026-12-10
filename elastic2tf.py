@@ -1627,8 +1627,19 @@ def render_fleet_split(ctx, header, with_moved):
         return (f"# {comment}\n" if comment else "") + b.render() + "\n"
 
     by_parent = defaultdict(list)
+    pkg_users = defaultdict(set)   # package-rn -> agent policies (rn) die hem gebruiken
     for b, c in ipols:
         by_parent[getattr(b, "parent", None)].append((b, c))
+        if getattr(b, "pkg_rn", None):
+            pkg_users[b.pkg_rn].add(getattr(b, "parent", None))
+    # package dat door één agent policy gebruikt wordt: in het bestand van die policy
+    pkg_home, shared = defaultdict(list), []
+    for b, c in pkgs:
+        users = pkg_users.get(HEADER_RE.match(b.header).group(2), set())
+        if len(users) == 1 and None not in users:
+            pkg_home[next(iter(users))].append((b, c))
+        else:
+            shared.append((b, c))
     used, outs = set(), []
     for b, comment in agents:
         rn = HEADER_RE.match(b.header).group(2)
@@ -1639,6 +1650,10 @@ def render_fleet_split(ctx, header, with_moved):
             fname, i = f"{base}-{i}", i + 1
         used.add(fname.lower())
         parts = [one(b, comment)]
+        own_pkgs = pkg_home.pop(rn, [])
+        if own_pkgs:
+            parts.append(f"# ---- integration packages ({len(own_pkgs)})\n")
+            parts += [one(pb, pc) for pb, pc in own_pkgs]
         kids = by_parent.pop(rn, [])
         if kids:
             parts.append(f"# ---- integration policies van deze agent policy ({len(kids)})\n")
@@ -1650,10 +1665,12 @@ def render_fleet_split(ctx, header, with_moved):
         files[f"{m}/integration-policies.tf"] = header + "\n" + (
             "# Integration policies waarvan de agent policy niet in deze run zit.\n\n") + \
             "\n".join(one(b, c) for b, c in rest)
-    if pkgs:
+    shared += [x for v in pkg_home.values() for x in v]
+    if shared:
         files[f"{m}/integrations.tf"] = header + "\n" + (
-            "# Installatie van de integration packages die de policies gebruiken.\n\n") + \
-            "\n".join(one(b, c) for b, c in pkgs)
+            "# Integration packages die door meerdere agent policies gebruikt worden\n"
+            "# (een package mag maar één keer bestaan).\n\n") + \
+            "\n".join(one(b, c) for b, c in shared)
     files[f"{m}/versions.tf"] = header + "\n" + (
         "terraform {\n  required_providers {\n    elasticstack = {\n"
         "      source = \"elastic/elasticstack\"\n    }\n  }\n}\n")
@@ -1934,6 +1951,7 @@ def conv_fleet_integration_policy(doc, ctx, space):
             if pkg_version_key(pkg.get("version")) > pkg_version_key(info["version"]):
                 info["version"] = pkg.get("version")
             b.attr("integration_name", f"elasticstack_fleet_integration.{info['rn']}.name", raw=True)
+            b.pkg_rn = info["rn"]
         b.attr("integration_version", pkg.get("version"))
         if p.get("additional_datastreams_permissions"):
             b.attr("additional_datastreams_permissions", p["additional_datastreams_permissions"])
