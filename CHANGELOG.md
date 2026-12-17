@@ -4,6 +4,19 @@ Alle noemenswaardige wijzigingen in dit project. Formaat volgens
 [Keep a Changelog](https://keepachangelog.com/nl/1.1.0/), versies volgens
 [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2026-12-17
+
+### Gewijzigd
+- Met `--output-dir` komt elke ingest pipeline in een eigen bestand in de submap
+  `ingest_pipelines/` (bijv. `ingest_pipelines/logs-app.tf`), als los resource-block. Die submap
+  is een Terraform-module: `ingest_pipelines.tf` roept hem aan, `versions.tf` staat in de submap.
+  Import-blocks gebruiken het module-adres. Na de upgrade eenmalig `terraform init`.
+- Door elastic2tf gemaakte pipeline-bestanden die niet meer terugkomen, worden opgeruimd.
+
+### Toegevoegd
+- `--no-split-ingest-pipelines`: alle pipelines in `ingest_pipelines.tf` met `for_each` (oude gedrag).
+- `--with-moved` verplaatst bestaande pipelines (los block of `for_each`-adres) naar de module.
+
 ## [0.11.0] - 2026-12-10
 
 ### Gewijzigd

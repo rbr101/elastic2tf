@@ -308,6 +308,7 @@ gerefereerde objecten (data views, visualisaties). Een `export.ndjson` uit
 | `--no-for-each` | Elk object als los resource-block in plaats van één resource met `for_each` per type (zie [Output](#output)). |
 | `--with-imports` | Voegt `imports.tf` toe met `import`-blocks (Terraform ≥ 1.5). |
 | `--cluster-uuid UUID` | Cluster UUID (uit `GET /`) voor import-ID's van ES-resources. |
+| `--no-split-ingest-pipelines` | Bij `--output-dir` alle ingest pipelines in `ingest_pipelines.tf` (met `for_each`), zoals vóór v0.12.0, in plaats van één bestand per pipeline in de submap `ingest_pipelines/` (zie [Ingest pipelines](#ingest-pipelines)). |
 | `-V`, `--version` | Toon de versie. |
 
 ### Direct ophalen via de API
@@ -418,7 +419,9 @@ Met `--output-dir` komt elk type in een eigen bestand:
 | `data_views.tf` | data views (uit data streams en uit de Kibana API) |
 | `index_templates.tf`, `component_templates.tf` | templates |
 | `ilm_policies.tf`, `snapshot_lifecycle.tf` | ILM- en SLM-policies |
-| `ingest_pipelines.tf` | ingest pipelines |
+| `ingest_pipelines.tf` | aanroep van de module `ingest_pipelines` (met `-o`/stdout of `--no-split-ingest-pipelines`: de pipelines zelf) |
+| `ingest_pipelines/<pipeline>.tf` | per ingest pipeline één bestand (zie [Ingest pipelines](#ingest-pipelines)) |
+| `ingest_pipelines/versions.tf` | provider van de module |
 | `security_roles.tf`, `security_role_mappings.tf` | rollen en role mappings |
 | `cluster_settings.tf` | cluster settings |
 | `spaces.tf` | Kibana spaces |
@@ -538,6 +541,24 @@ Overlappen patterns met streams uit een andere groep, dan volgt een waarschuwing
 `GET kbn:/api/data_views` geeft geen tijdveld terug. Het script neemt dan `--time-field` aan en
 meldt dat. Gebruik `GET kbn:/api/data_views/data_view/<id>` voor het echte tijdveld, source
 filters, runtime fields en field attributes. Field formats worden niet omgezet.
+
+### Ingest pipelines
+
+Met `--output-dir` komt elke ingest pipeline in een eigen bestand in de submap
+`ingest_pipelines/`, genoemd naar de pipeline (`Logs App` → `ingest_pipelines/logs-app.tf`), als
+gewoon resource-block. Komen twee namen op hetzelfde bestand uit, dan krijgt de tweede `-2`, `-3`, …
+
+Terraform leest geen submappen, daarom is `ingest_pipelines/` een module: `ingest_pipelines.tf`
+in de root roept hem aan en `ingest_pipelines/versions.tf` noemt de provider. Na het toevoegen van
+de module eenmalig `terraform init` draaien. Import-blocks gebruiken het module-adres
+(`module.ingest_pipelines.elasticstack_elasticsearch_ingest_pipeline.<naam>`) en `--with-moved`
+verplaatst bestaande pipelines (los block of `for_each`-adres) naar de module.
+
+Door elastic2tf gemaakte pipeline-bestanden die niet meer in de output zitten (verwijderde of
+hernoemde pipelines) worden opgeruimd; eigen bestanden in de submap blijven staan.
+
+Met `-o`, naar stdout of met `--no-split-ingest-pipelines` staan alle pipelines met `for_each`
+in `ingest_pipelines.tf`, zoals vóór v0.12.0.
 
 ### ILM
 
@@ -859,6 +880,8 @@ Met `--with-imports` maakt het script `import`-blocks, zodat Terraform bestaande
 overneemt in plaats van ze opnieuw aan te maken (Terraform ≥ 1.5).
 
 - Kibana-resources (data views, connectors, rules, Fleet agent policies) gebruiken `<space>/<id>`.
+- Resources in een module (Fleet met `--output-dir`, ingest pipelines met `--output-dir`) krijgen
+  het module-adres, bijv. `module.ingest_pipelines.elasticstack_elasticsearch_ingest_pipeline.<naam>`.
 - Elasticsearch-resources en spaces hebben de cluster UUID nodig: geef `--cluster-uuid` mee
   (te vinden met `GET /`, veld `cluster_uuid`). Zonder UUID worden voor deze resources geen
   import-blocks gemaakt.
